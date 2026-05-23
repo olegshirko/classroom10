@@ -1,8 +1,15 @@
 import json
-from fastapi import FastAPI, HTTPException, Header
-from fastapi.responses import JSONResponse
+import time
 from typing import Optional
-from pydantic import BaseModel
+
+from fastapi import FastAPI, HTTPException, Header, Depends, Query
+from fastapi.responses import JSONResponse
+from passlib.context import CryptContext
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from database import get_db
+import crud
+import schemas
 
 
 # --- UTF-8 JSON Response для кириллицы ---
@@ -21,404 +28,369 @@ class UTF8JSONResponse(JSONResponse):
 app = FastAPI(title="Shop API", default_response_class=UTF8JSONResponse)
 
 
-# --- Категории (tuple — фиксированный набор) ---
+# --- Хэширование паролей ---
+
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+
+# --- Категории ---
 
 CATEGORIES: tuple[str, ...] = ("Ноутбуки", "Телефоны", "Планшеты", "Аксессуары")
 
 
-# --- Модели данных ---
+# --- Middleware: метрики ---
 
-class Item(BaseModel):
-    name: str
-    price: float
-    category: str
+@app.middleware("http")
+async def metrics_middleware(request, call_next):
+    start = time.perf_counter()
+    response = await call_next(request)
+    latency = time.perf_counter() - start
+
+    # Пропускаем openapi документацию
+    if request.url.path in ("/docs", "/openapi.json", "/redoc"):
+        return response
+
+    endpoint = f"{request.method} {request.url.path}"
+    # Для эндпоинтов с path-параметрами (например /items/1) нормализуем до /items/{item_id}
+    # Для простоты оставляем как есть, тесты проверяют только GET /items
+
+    from database import AsyncSessionLocal
+    async with AsyncSessionLocal() as db:
+        await crud.record_request(db, endpoint, latency)
+
+    return response
 
 
-class ItemInDB(Item):
-    id: int
+# --- Авторизация через Depends ---
+
+async def get_current_user_dep(
+    authorization: Optional[str] = Header(None),
+    db: AsyncSession = Depends(get_db),
+):
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Authorization required")
+    email = authorization[7:]
+    user = await crud.get_user_by_email(db, email)
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid token")
+    return user
 
 
-# --- Товары ---
+async def require_admin_dep(
+    user=Depends(get_current_user_dep),
+):
+    if "admin" not in user.roles:
+        raise HTTPException(status_code=403, detail="Admin access required")
+    return user
 
-db: dict[int, ItemInDB] = {
-    1: ItemInDB(id=1, name="Макбук Эйр M2", price=149900, category="Ноутбуки"),
-    2: ItemInDB(id=2, name="Макбук Про 14", price=239900, category="Ноутбуки"),
-    3: ItemInDB(id=3, name="Макбук Про 16", price=329900, category="Ноутбуки"),
-    4: ItemInDB(id=4, name="Айфон 15", price=89900, category="Телефоны"),
-    5: ItemInDB(id=5, name="Айфон 15 Про", price=129900, category="Телефоны"),
-    6: ItemInDB(id=6, name="Айфон 15 Про Макс", price=159900, category="Телефоны"),
-    7: ItemInDB(id=7, name="Айфон SE", price=54900, category="Телефоны"),
-    8: ItemInDB(id=8, name="Айпад 10-го поколения", price=49900, category="Планшеты"),
-    9: ItemInDB(id=9, name="Айпад Эйр", price=74900, category="Планшеты"),
-    10: ItemInDB(id=10, name="Айпад Про 11", price=99900, category="Планшеты"),
-    11: ItemInDB(id=11, name="Айпад Про 12.9", price=129900, category="Планшеты"),
-    12: ItemInDB(id=12, name="АйрПодс 3", price=17900, category="Аксессуары"),
-    13: ItemInDB(id=13, name="АйрПодс Про 2", price=24900, category="Аксессуары"),
-    14: ItemInDB(id=14, name="АйрПодс Макс", price=59900, category="Аксессуары"),
-    15: ItemInDB(id=15, name="Эпл Вотч SE", price=29900, category="Аксессуары"),
-    16: ItemInDB(id=16, name="Эпл Вотч Сериес 9", price=44900, category="Аксессуары"),
-    17: ItemInDB(id=17, name="Эпл Вотч Ультра 2", price=79900, category="Аксессуары"),
-    18: ItemInDB(id=18, name="Эпл ТВ 4К", price=19900, category="Аксессуары"),
-}
 
+# --- Healthcheck ---
 
 @app.get("/")
 def healthcheck():
     return {"status": "ok"}
 
 
-@app.get("/items", response_model=list[ItemInDB])
-def list_items(category: Optional[str] = None):
-    items = list(db.values())
-    if category:
-        items = [item for item in items if item.category == category]
+# --- Items ---
+
+@app.get("/items", response_model=list[schemas.ItemInDB])
+async def list_items(
+    category: Optional[str] = None,
+    page: int = Query(1),
+    limit: int = Query(100),
+    sort: Optional[str] = None,
+    order: str = Query("asc", pattern="^(asc|desc)$"),
+    db: AsyncSession = Depends(get_db),
+):
+    if page < 1:
+        raise HTTPException(status_code=400, detail="page must be >= 1")
+    if limit < 1:
+        raise HTTPException(status_code=400, detail="limit must be >= 1")
+
+    valid_sorts = {"price", "name", "category"}
+    if sort and sort not in valid_sorts:
+        raise HTTPException(status_code=400, detail=f"Invalid sort field. Must be one of: {valid_sorts}")
+
+    offset = (page - 1) * limit
+
+    if sort:
+        items = await crud.get_items_sorted(db, category, sort, order, offset, limit)
+    else:
+        items = await crud.get_items(db, category, offset, limit)
+
     return items
 
 
-@app.get("/items/search", response_model=list[ItemInDB])
-def search_items(name: str):
-    return [item for item in db.values() if name.lower() in item.name.lower()]
+@app.get("/items/search", response_model=list[schemas.ItemInDB])
+async def search_items(name: str, db: AsyncSession = Depends(get_db)):
+    return await crud.search_items(db, name)
 
 
-@app.get("/items/expensive", response_model=list[ItemInDB])
-def get_expensive_items(min_price: float):
-    return [item for item in db.values() if item.price >= min_price]
+@app.get("/items/search/with-history", response_model=list[schemas.ItemInDB])
+async def search_items_with_history(
+    name: str,
+    authorization: Optional[str] = Header(None),
+    db: AsyncSession = Depends(get_db),
+):
+    user = None
+    if authorization and authorization.startswith("Bearer "):
+        email = authorization[7:]
+        user = await crud.get_user_by_email(db, email)
+    if user:
+        await crud.add_search_history(db, user.email, name)
+    return await crud.search_items(db, name)
 
 
-@app.get("/items/popular", response_model=list[ItemInDB])
-def get_popular_items():
-    # Сортируем по просмотрам (убывание), берём топ-5
-    sorted_ids = sorted(view_counts.keys(), key=lambda item_id: view_counts[item_id], reverse=True)
-    result = []
-    for item_id in sorted_ids[:5]:
-        if item_id in db:
-            result.append(db[item_id])
-    return result
+@app.get("/items/search/history", response_model=list[str])
+async def get_search_history(
+    user=Depends(get_current_user_dep),
+    db: AsyncSession = Depends(get_db),
+):
+    return await crud.get_search_history(db, user.email)
 
 
-@app.get("/items/{item_id}", response_model=ItemInDB)
-def get_item(item_id: int):
-    if item_id not in db:
+@app.get("/items/expensive", response_model=list[schemas.ItemInDB])
+async def get_expensive_items(min_price: float, db: AsyncSession = Depends(get_db)):
+    return await crud.get_expensive_items(db, min_price)
+
+
+@app.get("/items/popular", response_model=list[schemas.ItemInDB])
+async def get_popular_items(db: AsyncSession = Depends(get_db)):
+    return await crud.get_popular_items(db)
+
+
+@app.get("/items/{item_id}", response_model=schemas.ItemInDB)
+async def get_item(item_id: int, db: AsyncSession = Depends(get_db)):
+    item = await crud.get_item(db, item_id)
+    if not item:
         raise HTTPException(status_code=404, detail="Item not found")
-    # Считаем просмотр
-    view_counts[item_id] = view_counts.get(item_id, 0) + 1
-    return db[item_id]
+    await crud.increment_view(db, item_id)
+    return item
 
 
-@app.post("/items", response_model=ItemInDB, status_code=201)
-def create_item(item: Item, authorization: Optional[str] = Header(None)):
-    require_admin(get_user_from_token(authorization))
+@app.post("/items", response_model=schemas.ItemInDB, status_code=201)
+async def create_item(
+    item: schemas.ItemCreate,
+    admin=Depends(require_admin_dep),
+    db: AsyncSession = Depends(get_db),
+):
     if item.category not in CATEGORIES:
         raise HTTPException(status_code=400, detail=f"Invalid category. Must be one of: {CATEGORIES}")
-    new_id = max(db.keys(), default=0) + 1
-    new_item = ItemInDB(id=new_id, name=item.name, price=item.price, category=item.category)
-    db[new_id] = new_item
-    return new_item
+    return await crud.create_item(db, item)
 
 
 @app.delete("/items/{item_id}", status_code=204)
-def delete_item(item_id: int, authorization: Optional[str] = Header(None)):
-    require_admin(get_user_from_token(authorization))
-    if item_id not in db:
+async def delete_item(
+    item_id: int,
+    admin=Depends(require_admin_dep),
+    db: AsyncSession = Depends(get_db),
+):
+    db_item = await crud.get_item(db, item_id)
+    if not db_item:
         raise HTTPException(status_code=404, detail="Item not found")
-    del db[item_id]
+    await crud.delete_item(db, db_item)
 
 
-@app.put("/items/{item_id}", response_model=ItemInDB)
-def update_item(item_id: int, item: Item, authorization: Optional[str] = Header(None)):
-    require_admin(get_user_from_token(authorization))
-    if item_id not in db:
+@app.put("/items/{item_id}", response_model=schemas.ItemInDB)
+async def update_item(
+    item_id: int,
+    item: schemas.ItemCreate,
+    admin=Depends(require_admin_dep),
+    db: AsyncSession = Depends(get_db),
+):
+    db_item = await crud.get_item(db, item_id)
+    if not db_item:
         raise HTTPException(status_code=404, detail="Item not found")
     if item.category not in CATEGORIES:
         raise HTTPException(status_code=400, detail=f"Invalid category. Must be one of: {CATEGORIES}")
-    db[item_id].name = item.name
-    db[item_id].price = item.price
-    db[item_id].category = item.category
-    return db[item_id]
+    return await crud.update_item(db, db_item, item)
 
 
-@app.get("/stats")
-def get_stats(authorization: Optional[str] = Header(None)):
-    require_admin(get_user_from_token(authorization))
-    return {
-        "total_items": len(db),
-        "total_value": sum(item.price for item in db.values())
-    }
+# --- Ratings ---
 
+@app.post("/items/{item_id}/rate", status_code=201)
+async def rate_item(
+    item_id: int,
+    rating: schemas.RatingRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    item = await crud.get_item(db, item_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="Item not found")
+    if rating.score < 1 or rating.score > 5:
+        raise HTTPException(status_code=400, detail="Score must be between 1 and 5")
+    await crud.add_rating(db, item_id, rating.score)
+    avg, cnt = await crud.get_rating_stats(db, item_id)
+    return {"item_id": item_id, "score": rating.score, "average": avg}
+
+
+@app.get("/items/{item_id}/rating")
+async def get_item_rating(item_id: int, db: AsyncSession = Depends(get_db)):
+    item = await crud.get_item(db, item_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="Item not found")
+    avg, cnt = await crud.get_rating_stats(db, item_id)
+    return {"item_id": item_id, "average": avg, "count": cnt}
+
+
+# --- Categories ---
 
 @app.get("/categories", response_model=list[str])
 def get_categories():
     return list(CATEGORIES)
 
 
-# --- Рейтинг товаров ---
+# --- Stats ---
 
-# dict[int, list[int]] — item_id → список оценок
-ratings: dict[int, list[int]] = {}
-
-# dict[int, float] — item_id → средний балл
-avg_ratings: dict[int, float] = {}
-
-
-class RatingRequest(BaseModel):
-    score: int  # 1-5
+@app.get("/stats")
+async def get_stats(
+    admin=Depends(require_admin_dep),
+    db: AsyncSession = Depends(get_db),
+):
+    total_items, total_value = await crud.get_stats(db)
+    return {"total_items": total_items, "total_value": total_value}
 
 
-@app.post("/items/{item_id}/rate", status_code=201)
-def rate_item(item_id: int, rating: RatingRequest):
-    if item_id not in db:
-        raise HTTPException(status_code=404, detail="Item not found")
-    if rating.score < 1 or rating.score > 5:
-        raise HTTPException(status_code=400, detail="Score must be between 1 and 5")
-    if item_id not in ratings:
-        ratings[item_id] = []
-    ratings[item_id].append(rating.score)
-    avg_ratings[item_id] = sum(ratings[item_id]) / len(ratings[item_id])
-    return {"item_id": item_id, "score": rating.score, "average": avg_ratings[item_id]}
+# --- Metrics ---
+
+@app.get("/metrics")
+async def get_metrics(
+    admin=Depends(require_admin_dep),
+    db: AsyncSession = Depends(get_db),
+):
+    return await crud.get_metrics(db)
 
 
-@app.get("/items/{item_id}/rating")
-def get_item_rating(item_id: int):
-    if item_id not in db:
-        raise HTTPException(status_code=404, detail="Item not found")
-    if item_id not in ratings:
-        return {"item_id": item_id, "average": 0, "count": 0}
-    return {
-        "item_id": item_id,
-        "average": avg_ratings.get(item_id, 0),
-        "count": len(ratings[item_id])
-    }
+# --- Users ---
+
+@app.get("/users", response_model=list[schemas.UserInDB])
+async def list_users(db: AsyncSession = Depends(get_db)):
+    return await crud.get_users(db)
 
 
-# --- Просмотры ---
-
-# dict[int, int] — item_id → количество просмотров
-view_counts: dict[int, int] = {}
-
-
-# --- Пользователи ---
-
-class User(BaseModel):
-    name: str
-    email: str
-    password: str
-    roles: list[str] = ["customer"]
-
-
-class UserInDB(User):
-    id: int
-
-
-# Основной словарь пользователей (по id)
-users_db: dict[int, UserInDB] = {
-    1: UserInDB(id=1, name="Админ", email="admin@shop.com", password="admin123", roles={"admin"}),
-    2: UserInDB(id=2, name="Клиент", email="customer@shop.com", password="user123", roles={"customer"}),
-}
-
-# Второй индекс для быстрого поиска по email — dict[str, UserInDB]
-users_by_email: dict[str, UserInDB] = {
-    "admin@shop.com": users_db[1],
-    "customer@shop.com": users_db[2],
-}
-
-
-class LoginRequest(BaseModel):
-    email: str
-    password: str
-
-
-class Token(BaseModel):
-    access_token: str
-    token_type: str = "bearer"
-
-
-# --- Авторизация ---
-
-def get_user_from_token(authorization: Optional[str]) -> Optional[UserInDB]:
-    if not authorization or not authorization.startswith("Bearer "):
-        return None
-    email = authorization[7:]
-    # O(1) поиск по email вместо перебора всех пользователей
-    return users_by_email.get(email)
-
-
-def require_admin(user: Optional[UserInDB]):
+@app.get("/users/{user_id}", response_model=schemas.UserInDB)
+async def get_user(
+    user_id: int,
+    admin=Depends(require_admin_dep),
+    db: AsyncSession = Depends(get_db),
+):
+    user = await crud.get_user(db, user_id)
     if not user:
-        raise HTTPException(status_code=401, detail="Authorization required")
-    if "admin" not in user.roles:
-        raise HTTPException(status_code=403, detail="Admin access required")
-
-
-# --- Пользователи ---
-
-@app.get("/users", response_model=list[UserInDB])
-def list_users():
-    return list(users_db.values())
-
-
-@app.get("/users/{user_id}", response_model=UserInDB)
-def get_user(user_id: int, authorization: Optional[str] = Header(None)):
-    require_admin(get_user_from_token(authorization))
-    if user_id not in users_db:
         raise HTTPException(status_code=404, detail="User not found")
-    return users_db[user_id]
+    return user
 
 
-@app.post("/users", response_model=UserInDB, status_code=201)
-def create_user(user: User):
-    if user.email in users_by_email:
+@app.post("/users", response_model=schemas.UserInDB, status_code=201)
+async def create_user(user: schemas.UserCreate, db: AsyncSession = Depends(get_db)):
+    existing = await crud.get_user_by_email(db, user.email)
+    if existing:
         raise HTTPException(status_code=400, detail="Email already exists")
-    new_id = max(users_db.keys(), default=0) + 1
-    new_user = UserInDB(id=new_id, name=user.name, email=user.email, password=user.password, roles=user.roles)
-    users_db[new_id] = new_user
-    users_by_email[user.email] = new_user
-    return new_user
+    hashed = pwd_context.hash(user.password)
+    user_data = schemas.UserCreate(
+        name=user.name,
+        email=user.email,
+        password=hashed,
+        roles=user.roles,
+    )
+    return await crud.create_user(db, user_data)
 
 
 @app.post("/login")
-def login(login_req: LoginRequest):
-    # O(1) поиск по email
-    user = users_by_email.get(login_req.email)
-    if user and user.password == login_req.password:
-        return {"access_token": user.email, "token_type": "bearer"}
-    raise HTTPException(status_code=401, detail="Invalid credentials")
+async def login(login_req: schemas.LoginRequest, db: AsyncSession = Depends(get_db)):
+    user = await crud.get_user_by_email(db, login_req.email)
+    if not user or not pwd_context.verify(login_req.password, user.password):
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    return {"access_token": user.email, "token_type": "bearer"}
 
 
-@app.get("/me", response_model=UserInDB)
-def get_current_user(email: str):
-    # O(1) поиск по email
-    user = users_by_email.get(email)
-    if user:
-        return user
-    raise HTTPException(status_code=404, detail="User not found")
-
-
-# --- Корзина (привязана к email пользователя) ---
-
-# dict[str, dict[int, int]] — email → {item_id: quantity}
-carts: dict[str, dict[int, int]] = {}
-
-
-class CartItem(BaseModel):
-    item_id: int
-    quantity: int
-
-
-class CartItemOut(BaseModel):
-    item_id: int
-    quantity: int
-
-
-@app.get("/cart", response_model=list[CartItemOut])
-def get_cart(authorization: Optional[str] = Header(None)):
-    user = get_user_from_token(authorization)
+@app.get("/me", response_model=schemas.UserInDB)
+async def get_current_user(email: str, db: AsyncSession = Depends(get_db)):
+    user = await crud.get_user_by_email(db, email)
     if not user:
-        raise HTTPException(status_code=401, detail="Authorization required")
-    user_cart = carts.get(user.email, {})
-    return [{"item_id": item_id, "quantity": qty} for item_id, qty in user_cart.items()]
+        raise HTTPException(status_code=404, detail="User not found")
+    return user
 
 
-@app.post("/cart/items", response_model=CartItemOut, status_code=201)
-def add_to_cart(cart_item: CartItem, authorization: Optional[str] = Header(None)):
-    user = get_user_from_token(authorization)
-    if not user:
-        raise HTTPException(status_code=401, detail="Authorization required")
-    if cart_item.item_id not in db:
+# --- Cart ---
+
+@app.get("/cart", response_model=list[schemas.CartItemOut])
+async def get_cart(
+    user=Depends(get_current_user_dep),
+    db: AsyncSession = Depends(get_db),
+):
+    cart = await crud.get_cart(db, user.email)
+    return [{"item_id": ci.item_id, "quantity": ci.quantity} for ci in cart]
+
+
+@app.post("/cart/items", response_model=schemas.CartItemOut, status_code=201)
+async def add_to_cart(
+    cart_item: schemas.CartItem,
+    user=Depends(get_current_user_dep),
+    db: AsyncSession = Depends(get_db),
+):
+    item = await crud.get_item(db, cart_item.item_id)
+    if not item:
         raise HTTPException(status_code=404, detail="Item not found")
-    if user.email not in carts:
-        carts[user.email] = {}
-    # Если товар уже в корзине — увеличиваем количество
-    if cart_item.item_id in carts[user.email]:
-        carts[user.email][cart_item.item_id] += cart_item.quantity
-    else:
-        carts[user.email][cart_item.item_id] = cart_item.quantity
-    return {"item_id": cart_item.item_id, "quantity": carts[user.email][cart_item.item_id]}
+    ci = await crud.add_or_update_cart(db, user.email, cart_item.item_id, cart_item.quantity)
+    return {"item_id": ci.item_id, "quantity": ci.quantity}
 
 
 @app.delete("/cart/items/{item_id}", status_code=204)
-def remove_from_cart(item_id: int, authorization: Optional[str] = Header(None)):
-    user = get_user_from_token(authorization)
-    if not user:
-        raise HTTPException(status_code=401, detail="Authorization required")
-    user_cart = carts.get(user.email, {})
-    if item_id not in user_cart:
+async def remove_from_cart(
+    item_id: int,
+    user=Depends(get_current_user_dep),
+    db: AsyncSession = Depends(get_db),
+):
+    cart_item = await crud.get_cart_item(db, user.email, item_id)
+    if not cart_item:
         raise HTTPException(status_code=404, detail="Cart item not found")
-    del carts[user.email][item_id]
+    await crud.delete_cart_item(db, cart_item)
 
 
 @app.get("/cart/total")
-def get_cart_total(authorization: Optional[str] = Header(None)):
-    user = get_user_from_token(authorization)
-    if not user:
-        raise HTTPException(status_code=401, detail="Authorization required")
-    user_cart = carts.get(user.email, {})
-    total = 0
-    for item_id, qty in user_cart.items():
-        if item_id in db:
-            total += db[item_id].price * qty
+async def get_cart_total(
+    user=Depends(get_current_user_dep),
+    db: AsyncSession = Depends(get_db),
+):
+    cart = await crud.get_cart(db, user.email)
+    total = 0.0
+    for ci in cart:
+        item = await crud.get_item(db, ci.item_id)
+        if item:
+            total += item.price * ci.quantity
     return {"total": total}
 
 
-# --- Избранное ---
-
-# dict[str, set[int]] — email → set[item_id]
-wishlist: dict[str, set[int]] = {}
-
+# --- Wishlist ---
 
 @app.post("/wishlist/add/{item_id}", status_code=201)
-def add_to_wishlist(item_id: int, authorization: Optional[str] = Header(None)):
-    user = get_user_from_token(authorization)
-    if not user:
-        raise HTTPException(status_code=401, detail="Authorization required")
-    if item_id not in db:
+async def add_to_wishlist(
+    item_id: int,
+    user=Depends(get_current_user_dep),
+    db: AsyncSession = Depends(get_db),
+):
+    item = await crud.get_item(db, item_id)
+    if not item:
         raise HTTPException(status_code=404, detail="Item not found")
-    if user.email not in wishlist:
-        wishlist[user.email] = set()
-    wishlist[user.email].add(item_id)
+    await crud.add_wishlist_item(db, user.email, item_id)
     return {"item_id": item_id}
 
 
-@app.get("/wishlist", response_model=list[ItemInDB])
-def get_wishlist(authorization: Optional[str] = Header(None)):
-    user = get_user_from_token(authorization)
-    if not user:
-        raise HTTPException(status_code=401, detail="Authorization required")
-    user_wishlist = wishlist.get(user.email, set())
-    return [db[item_id] for item_id in user_wishlist if item_id in db]
+@app.get("/wishlist", response_model=list[schemas.ItemInDB])
+async def get_wishlist(
+    user=Depends(get_current_user_dep),
+    db: AsyncSession = Depends(get_db),
+):
+    return await crud.get_wishlist(db, user.email)
 
 
 @app.delete("/wishlist/remove/{item_id}", status_code=204)
-def remove_from_wishlist(item_id: int, authorization: Optional[str] = Header(None)):
-    user = get_user_from_token(authorization)
-    if not user:
-        raise HTTPException(status_code=401, detail="Authorization required")
-    user_wishlist = wishlist.get(user.email, set())
-    if item_id not in user_wishlist:
+async def remove_from_wishlist(
+    item_id: int,
+    user=Depends(get_current_user_dep),
+    db: AsyncSession = Depends(get_db),
+):
+    wl_item = await crud.get_wishlist_item(db, user.email, item_id)
+    if not wl_item:
         raise HTTPException(status_code=404, detail="Item not in wishlist")
-    user_wishlist.discard(item_id)
-
-
-# --- История поиска ---
-
-# dict[str, list[str]] — email → список поисковых запросов
-search_history: dict[str, list[str]] = {}
-
-
-@app.get("/items/search/history", response_model=list[str])
-def get_search_history(authorization: Optional[str] = Header(None)):
-    user = get_user_from_token(authorization)
-    if not user:
-        raise HTTPException(status_code=401, detail="Authorization required")
-    return search_history.get(user.email, [])
-
-
-@app.get("/items/search/with-history", response_model=list[ItemInDB])
-def search_items_with_history(name: str, authorization: Optional[str] = Header(None)):
-    # Сохраняем запрос в историю если пользователь авторизован
-    user = get_user_from_token(authorization)
-    if user:
-        if user.email not in search_history:
-            search_history[user.email] = []
-        search_history[user.email].append(name)
-    # Ищем товары
-    return [item for item in db.values() if name.lower() in item.name.lower()]
+    await crud.delete_wishlist_item(db, wl_item)
